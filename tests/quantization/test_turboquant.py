@@ -61,6 +61,7 @@ from vllm.v1.attention.ops.turboquant_metadata import (
 
 TEST_TURBOQUANT_LAYER = "model.layers.0.self_attn"
 TURBOQUANT_SUPPORTED_CAPABILITY = DeviceCapability(8, 6)
+TURBOQUANT_SM80_CAPABILITY = DeviceCapability(8, 0)
 TURBOQUANT_ALT_SUPPORTED_CAPABILITY = DeviceCapability(12, 1)
 TURBOQUANT_TEST_SKIP_REASON = get_turboquant_platform_requirement()
 
@@ -960,7 +961,11 @@ def test_turboquant_validate_configuration_rejects_unsupported_cuda_device():
 
 @pytest.mark.parametrize(
     "device_capability",
-    [TURBOQUANT_SUPPORTED_CAPABILITY, TURBOQUANT_ALT_SUPPORTED_CAPABILITY],
+    [
+        TURBOQUANT_SM80_CAPABILITY,
+        TURBOQUANT_SUPPORTED_CAPABILITY,
+        TURBOQUANT_ALT_SUPPORTED_CAPABILITY,
+    ],
 )
 def test_turboquant_validate_configuration_allows_sinks(device_capability):
     reasons = TritonAttentionBackend.validate_configuration(
@@ -982,7 +987,11 @@ def test_turboquant_validate_configuration_allows_sinks(device_capability):
 
 @pytest.mark.parametrize(
     "device_capability",
-    [TURBOQUANT_SUPPORTED_CAPABILITY, TURBOQUANT_ALT_SUPPORTED_CAPABILITY],
+    [
+        TURBOQUANT_SM80_CAPABILITY,
+        TURBOQUANT_SUPPORTED_CAPABILITY,
+        TURBOQUANT_ALT_SUPPORTED_CAPABILITY,
+    ],
 )
 def test_turboquant_validate_configuration_allows_mm_prefix(device_capability):
     reasons = TritonAttentionBackend.validate_configuration(
