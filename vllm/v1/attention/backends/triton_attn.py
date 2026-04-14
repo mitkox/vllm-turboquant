@@ -135,6 +135,7 @@ class TritonAttentionMetadata:
     turboquant_seq_ids: torch.Tensor | None = None
     turboquant_token_seq_lens: torch.Tensor | None = None
     turboquant_query_positions: torch.Tensor | None = None
+    turboquant_requires_cache_readback: bool = False
     encoder_seq_lens: torch.Tensor | None = None
     encoder_seq_lens_cpu: torch.Tensor | None = None
     causal: bool = True
@@ -297,6 +298,10 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         seq_lens_cpu = common_attn_metadata.seq_lens.cpu()
         block_table_tensor = common_attn_metadata.block_table_tensor
         slot_mapping = common_attn_metadata.slot_mapping
+        slot_mapping_active = (
+            num_actual_tokens > 0
+            and bool(torch.any(slot_mapping[:num_actual_tokens] >= 0).item())
+        )
 
         use_cascade = common_prefix_len > 0
 
@@ -325,6 +330,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             seq_lens_cpu=seq_lens_cpu,
             block_table=block_table_tensor,
             slot_mapping=slot_mapping,
+            turboquant_requires_cache_readback=slot_mapping_active,
             causal=common_attn_metadata.causal,
             use_cascade=use_cascade,
             common_prefix_len=common_prefix_len,
@@ -1345,10 +1351,13 @@ class TritonAttentionImpl(AttentionImpl):
         output: torch.Tensor,
         attn_metadata: TritonAttentionMetadata,
     ) -> torch.Tensor:
-        # Pure prompt-prefill batches do not need to read back quantized KV from
-        # cache. Reuse the dense Triton prefill kernel so first-token latency is
-        # dominated by attention work instead of TurboQuant decode setup.
-        if self._can_use_turboquant_dense_prefill(query, attn_metadata):
+        # Dense Triton prefill can only consume live K/V directly. If the KV
+        # cache update has already materialized quantized KV before attention
+        # runs, we must read back from the TurboQuant cache instead.
+        if (
+            self._can_use_turboquant_dense_prefill(query, attn_metadata)
+            and not attn_metadata.turboquant_requires_cache_readback
+        ):
             context_attention_fwd(
                 q=query,
                 k=key,

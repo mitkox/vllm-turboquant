@@ -1287,6 +1287,7 @@ def test_turboquant_prefill_with_allocated_cache_uses_triton_prefill(monkeypatch
         cu_prefix_query_lens=None,
         prefix_kv_lens=None,
         suffix_kv_lens=None,
+        turboquant_requires_cache_readback=False,
     )
 
     called = {"context": False}
@@ -1403,6 +1404,7 @@ def test_turboquant_prefill_large_head_uses_triton_prefill(monkeypatch):
         cu_prefix_query_lens=None,
         prefix_kv_lens=None,
         suffix_kv_lens=None,
+        turboquant_requires_cache_readback=False,
     )
 
     called = {"context": False, "fallback": False}
@@ -1466,6 +1468,142 @@ def test_turboquant_prefill_large_head_uses_triton_prefill(monkeypatch):
     assert called["context"]
     assert not called["fallback"]
     torch.testing.assert_close(result, expected, atol=5e-3, rtol=5e-3)
+
+
+@torch.inference_mode()
+def test_turboquant_prefill_cache_readback_metadata_skips_triton_prefill(
+    monkeypatch,
+):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda device_id=0: TURBOQUANT_SUPPORTED_CAPABILITY,
+    )
+
+    impl = TritonAttentionImpl(
+        num_heads=4,
+        head_size=256,
+        scale=1.0 / math.sqrt(256),
+        num_kv_heads=2,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="turboquant35",
+        attn_type=AttentionType.DECODER,
+        turboquant_layer_name=TEST_TURBOQUANT_LAYER,
+        turboquant_metadata=_get_test_turboquant_metadata("turboquant35", 256, 2),
+    )
+
+    query = torch.randn(6, 4, 256, dtype=torch.float16)
+    key = torch.randn(6, 2, 256, dtype=torch.float16)
+    value = torch.randn_like(key)
+    output = torch.empty_like(query)
+    packed_dim = get_turboquant_packed_dim(256, "turboquant35")
+    key_cache = torch.zeros((1, 16, 2, packed_dim), dtype=torch.uint8)
+    value_cache = torch.zeros_like(key_cache)
+
+    attn_metadata = TritonAttentionMetadata(
+        num_actual_tokens=6,
+        max_query_len=6,
+        query_start_loc=torch.tensor([0, 6], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 6], dtype=torch.int32),
+        max_seq_len=6,
+        seq_lens=torch.tensor([6], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([6], dtype=torch.int32),
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        slot_mapping=torch.arange(6, dtype=torch.int32),
+        seq_threshold_3D=0,
+        num_par_softmax_segments=0,
+        softmax_segm_output=torch.empty(0),
+        softmax_segm_max=torch.empty(0),
+        softmax_segm_expsum=torch.empty(0),
+        use_cascade=False,
+        common_prefix_len=0,
+        cu_prefix_query_lens=None,
+        prefix_kv_lens=None,
+        suffix_kv_lens=None,
+        turboquant_requires_cache_readback=True,
+    )
+
+    called = {"decode": False}
+
+    monkeypatch.setattr(
+        triton_attn_module,
+        "context_attention_fwd",
+        lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError("cache-readback metadata must skip dense prefill")
+        ),
+    )
+
+    def fake_decode(**kwargs):
+        called["decode"] = True
+        kwargs["out"].copy_(torch.zeros_like(kwargs["out"]))
+
+    monkeypatch.setattr(
+        triton_attn_module,
+        "turboquant_decode_attention_fwd",
+        fake_decode,
+    )
+    monkeypatch.setattr(impl, "_validate_turboquant_device", lambda device: None)
+    monkeypatch.setattr(
+        impl,
+        "_get_turboquant_tables",
+        lambda device: (
+            (torch.empty(0), torch.empty(0)),
+            (torch.empty(0), torch.empty(0)),
+            {},
+            torch.empty(0),
+            None,
+        ),
+    )
+    monkeypatch.setattr(
+        impl,
+        "_ensure_turboquant_masks",
+        lambda device: (
+            torch.empty(0, dtype=torch.int32),
+            torch.empty(0, dtype=torch.int32),
+        ),
+    )
+    monkeypatch.setattr(
+        impl,
+        "_build_turboquant_token_metadata",
+        lambda metadata, kv_lens=None, query_position_offset=0: (
+            torch.zeros(query.shape[0], dtype=torch.int32),
+            torch.full(
+                (query.shape[0],),
+                int(metadata.seq_lens[0].item()),
+                dtype=torch.int32,
+            ),
+            torch.arange(query.shape[0], dtype=torch.int32),
+        ),
+    )
+    monkeypatch.setattr(
+        impl,
+        "_get_turboquant_query_group_indices",
+        lambda device: (
+            torch.empty(0, dtype=torch.int32),
+            torch.empty(0, dtype=torch.int32),
+            torch.empty(0, dtype=torch.int32),
+        ),
+    )
+    monkeypatch.setattr(
+        impl,
+        "_get_turboquant_decode_tables",
+        lambda device: (torch.empty(0), torch.empty(0)),
+    )
+
+    result = impl._forward_turboquant(
+        query=query,
+        key=key,
+        value=value,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        output=output,
+        attn_metadata=attn_metadata,
+    )
+
+    assert called["decode"]
+    torch.testing.assert_close(result, torch.zeros_like(query))
 
 
 @pytest.mark.skipif(
@@ -1609,6 +1747,7 @@ def test_turboquant_prefill_reads_quantized_cache(cache_dtype: str):
         cu_prefix_query_lens=None,
         prefix_kv_lens=None,
         suffix_kv_lens=None,
+        turboquant_requires_cache_readback=True,
     )
 
     output = torch.empty_like(query)
